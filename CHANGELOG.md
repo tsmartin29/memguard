@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-29 (memcap: a hard memory cap per command)
+- New `memcap`: runs a command and kills it with everything it started when together they hold more than the cap; or watches a folder and kills any single process there over the cap. Looks ten times a second, fifty times from a quarter of the cap on (the folder: twice a second), measures `ri_phys_footprint`, says who held how much, exit code 137.
+- Why: `memguard.py` looks every 15 s and waits until the whole Mac is low. A looping test was reported at 122 GB in 2 min 20 s ([claude-code#91081](https://github.com/anthropics/claude-code/issues/91081)), about 1 GB a second.
+- `install.sh` links it, README section. Tests: 8 in `tests/test_memcap.py`, with real processes.
+
 ## 2026-11-08 (agentgate: roles, caps and Head review enforced by hooks)
 - New `agentgate/`: launch gate (Department, Role, Head brief, Cap, one at a time), spend watchdog (`agentcost.py` every 60 s, alert at 95% of cap, optional phone push), Head review reminder until a review file exists, Bash rules (no co-author trailer, Keychain, irreversible chip operations, protected ports, deploy only with `OWNER_OK=deploy`), public-wording rules.
 - Why: caps written in prompts were ignored (agents cannot see their spend) and head review was skipped; both now block or nag in code.

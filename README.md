@@ -14,6 +14,7 @@ Run 20-30 Claude Code sessions on a 24 GB laptop and sooner or later two of them
 |---|---|
 | `memguard.py` | The guard. One pass per run (launchd runs it every 15 s). Pauses (`SIGSTOP`) the biggest session job when available memory is low, kills it when memory is critical, resumes jobs one by one when memory recovers, stops the lowest-ranked paused job if memory stays low too long, holds new heavy jobs when the disk is nearly full or swap is high while memory is short, alerts you once when a queued job has waited too long, copes with macOS sitting at pressure level 2 for hours, and dispatches the `heavyrun` queue (both lanes, with an optional drag-and-drop `manual_order`, and the timing lane's quiet window). |
 | `heavyrun` | Wrapper agents use to run heavy work: `heavyrun "<session>: <job>" <command...>`. Up to 3 jobs at once (memory permitting) plus a light lane for short small jobs. Runs commands with `nice -n 15`. `HEAVY_TIMING=1` adds the timing lane (below); `heavyrun --selftest-timing` is a dry run of it. |
+| `memcap.py`, `memcap` | A hard memory cap for one command (`memcap --limit 2G -- pytest`), or for every process started from a folder (`memcap --watch DIR`). Measures footprint, not RSS. |
 | `afterburner.py`, `afterburner` | Afterburner (DRS in Hangar; `drs` is an alias): `afterburner on 2h` raises the queue caps for a while (more heavy jobs as memory allows, a second light slot, `nice -n 10`) and drops back to normal by itself. |
 | `tidy.py`, `tidy` | One step to clean build output to the Trash, push unpushed branches and back up to an attached drive. `tidy --dry-run` shows the plan. |
 | `hangar/` | Hangar, an optional SwiftUI menu-bar app with buttons for DRS (afterburner), the agent modes, tidy, save and backup (`Hangar.swift`, `build.sh`, `shots/`). |
@@ -58,6 +59,22 @@ python3 ~/.config/memguard/memguard.py --dry-run               # log what it WOU
 ```
 
 Then paste `RULES.md` into your global `CLAUDE.md` so the agents actually use the queue.
+
+### A hard cap for one command (`memcap`)
+
+`memguard.py` looks every 15 s and acts when the whole Mac is low. A runaway test can take about 1 GB a second, so by then it can be too late. `memcap` closes that gap:
+
+```bash
+memcap --limit 2G -- python3 -m pytest -n 4      # the command and everything it started, together
+heavyrun "app: tests" memcap --limit 4G -- make test
+memcap --watch ~/agents/worktrees --limit 3G     # any single process working in that folder, whoever started it
+```
+
+- It reads `ri_phys_footprint` ten times a second, and fifty times from a quarter of the cap on (`--watch`: twice a second). `ps` RSS leaves out compressed pages, which is where a runaway's memory goes on macOS.
+- Over the cap, the command and all its children are killed at once (`SIGKILL`: a process that grows this fast rarely gets round to a clean exit). The exit code is 137 and one line says who held how much, so an agent can read why its command ended instead of running it again.
+- It is a watcher, not a kernel limit, so a very fast loop overshoots. Measured on an M-series Mac with a 1 GB cap and a loop that fills memory as fast as it can: ended at 2.0 GB, 0.2 s after the start. Cost: about 1% of one core, 6% near the cap.
+- A child whose parent has ended still counts and is killed too, as long as it stays in the command's session. A process that starts a session of its own **and** loses its parent is missed.
+- `--watch` only ends processes of your user whose working folder is that folder or below it. It refuses `/` and your home folder. Give it a folder that only agents work in: it cannot tell your own program there from an agent's.
 
 ### What it will and will not touch
 
