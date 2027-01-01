@@ -5,6 +5,8 @@
 # HEAVY lane (default): up to 3 jobs at once. memguard's dispatcher decides how many may run from available memory and in
 #   what order (priority tickets, then rank.txt, then first come), and lists the tickets allowed to start in visible.txt.
 #   Needs >= HEAVY_MIN_FREE (default 30) percent free memory to start.
+#   Name the job's REAL peak memory in the label, e.g. "app: three simulators (10 GB)": memguard starts heavy jobs one at a time and only
+#   when that size fits beside what is free. No size named = default_job_gb (3).
 # HEAVY_LIGHT=1  = LIGHT lane for short, small jobs (under ~15 min and ~1.5 GB: one build, a quick test). One at a time,
 #   own queue and lock, needs >= LIGHT_MIN_FREE (default 40) percent free. If the light job runs past 15 minutes a second
 #   light slot opens so short jobs don't wait behind it.
@@ -41,7 +43,7 @@ selftest_timing(){
 import os, sys, time
 sys.path.insert(0, sys.argv[1]); D = os.environ["MEMGUARD_HOME"]
 import memguard as m
-m.CFG["notify"] = False; m.mem = lambda: (16 * m.GB, 1); m.disk_and_swap = lambda: (99 * m.GB, 0)
+m.CFG["notify"] = False; m.mem = lambda: (16 * m.GB, 1); m.disk_and_swap = lambda: (99 * m.GB, 0); m.START_GAP = 0
 end = time.time() + 900
 while time.time() < end and not os.path.exists(os.path.join(D, "stop")):
     m.dispatch(); m.dispatch("queue_light", "queue_light_hold", heavy_lane=False); time.sleep(1)
@@ -146,7 +148,12 @@ allowed(){   # may this ticket start now?
     timing_hold && return 1   # no "nobody waiting" shortcut while a timing job waits or runs
     [ "$(ls "$Q" "$G/queue_light_hold" 2>/dev/null | grep -v ':$' | grep -vx "$name" | grep -c .)" = 0 ]; return
   fi
-  [ "$(ls "$Q" | sort | head -1)" = "$name" ]   # no fresh dispatcher list: first come, first served
+  # No fresh dispatcher list: first come, first served. A list that exists but is old means the guard stands still (an overloaded Mac),
+  # so then only ONE heavy job runs; otherwise everything would start just when nobody is watching.
+  if [ "$LIGHT" = 0 ] && [ -f "$G/visible.txt" ]; then
+    for d in "$G"/heavy.lock "$G"/heavy.slot*; do [ -d "$d" ] && kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null && return 1; done
+  fi
+  [ "$(ls "$Q" | sort | head -1)" = "$name" ]
 }
 USAGE_HELD=0
 while :; do

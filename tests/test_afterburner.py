@@ -15,6 +15,7 @@ def fresh_memguard(home):
     sys.modules.pop("memguard", None)
     mg = importlib.import_module("memguard")
     mg.CFG["notify"] = False
+    mg.CFG["size_gate"] = False   # these tests count the slots; named sizes and one start at a time: test_sizes.py
     return mg
 
 class Floors(unittest.TestCase):

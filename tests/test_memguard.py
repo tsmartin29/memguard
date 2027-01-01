@@ -17,6 +17,7 @@ class Base(unittest.TestCase):
         self.mg.mem = lambda: (self.avail, 1)
         self.mg.disk_and_swap = lambda: (self.disk, self.swap)
         self.mg.CFG["notify"] = False   # no real Mac notifications during tests
+        self.mg.CFG["size_gate"] = False   # these tests count the slots; named sizes and one start at a time: test_sizes.py
         self.avail, self.disk, self.swap = 5 * GB, 100 * GB, 0
         self.sleepers = []
     def tearDown(self):

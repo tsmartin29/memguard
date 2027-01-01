@@ -19,9 +19,12 @@ It only touches processes STARTED BY an agent session (some ancestor matches `se
 
 It also acts as the dispatcher for the `heavyrun` queue: it decides which queued jobs may start next
 (priority tickets, then rank.txt order, then first come first served) and holds all new heavy jobs while
-swap is high or the disk is nearly full. An optional manual_order file lets a UI drag-and-drop re-rank the queue.
+swap is high or the disk is nearly full. Heavy jobs start one at a time, and only when the memory a job names in its
+label ("render (10 GB)") fits beside what is free. An optional manual_order file lets a UI drag-and-drop re-rank the queue.
 Timing lane: `HEAVY_TIMING=1 heavyrun ...` opens a quiet window (no new job starts) so a benchmark runs on a quiet machine.
 Usage-limit prompt: with a usage.json (see usagegate.py) it asks what to do when weekly Claude usage is high; your choice can hold the queue.
+No endless waiting: an overloaded Mac can stop answering `ps`. Every system command here gets a few seconds; when ps stays
+silent, the running heavy jobs are paused until it answers again, and nothing new starts.
 Afterburner: `afterburner on 2h` (afterburner.py) raises the queue caps for a while (more heavy slots as memory allows, a second light
 slot, nice 10) and drops back by itself. The memory floors never change in any mode.
 
@@ -30,7 +33,7 @@ Usage:  memguard.py            one pass (this is what launchd runs)
         memguard.py --dry-run  one pass, log what it WOULD do, send no signals
         memguard.py --status   print memory, thresholds and the jobs it can see
 """
-import json, os, re, signal, subprocess, sys, time
+import json, os, re, signal, subprocess, sys, tempfile, time
 
 HOME_DIR = os.path.expanduser(os.environ.get("MEMGUARD_HOME", "~/.config/memguard"))
 CONFIG_FILE = os.path.expanduser(os.environ.get("MEMGUARD_CONFIG", os.path.join(HOME_DIR, "config.json")))
@@ -44,6 +47,11 @@ DEFAULTS = {
     "second_ok_gb": 10, "second_pause_gb": 7,    # extra heavy jobs resume above / are paused below
     "slot2_avail_gb": 10, "slot3_avail_gb": 14,  # the 2nd / 3rd heavy job may start at this much available memory
     "max_heavy_jobs": 3,          # at most this many heavy jobs keep running (heavyrun has 3 slots; afterburner can add more)
+    # Named sizes: a heavy job starts only when the memory its label names ("render (10 GB)", the largest GB number counts) fits beside
+    # what is free, less what jobs started in the last size_settle_seconds have named and may not have taken yet. One start per
+    # start_gap_seconds, so the next job sees what the last one takes. default_job_gb = a label without a size. size_gate False = off.
+    "size_gate": True, "default_job_gb": 3, "start_gap_seconds": 60, "size_settle_seconds": 300,
+    "ps_wait_seconds": 8,         # how long ps may take to answer (asked twice) before the running heavy jobs are paused
     # Stopping a job: SIGTERM, then up to stop_grace_seconds for it to save its work (a training run writing a checkpoint), then SIGKILL.
     # The grace is only 3 s when memory was already under kill_avail_gb, and it is cut short if memory falls under stop_hard_avail_gb.
     "stop_grace_seconds": 30, "stop_hard_avail_gb": 1.5,
@@ -110,6 +118,9 @@ HEADLESS = re.compile(CFG["headless_pattern"], re.I)
 STOP_GRACE = float(os.environ.get("MEMGUARD_STOP_GRACE", CFG["stop_grace_seconds"]))
 STOP_HARD_AVAIL = int(CFG["stop_hard_avail_gb"] * GB)
 EXTRA_SLOT_AVAIL = int(CFG["afterburner_extra_slot_gb"] * GB)
+SIZE_DEFAULT, START_GAP, SIZE_SETTLE = int(CFG["default_job_gb"] * GB), float(CFG["start_gap_seconds"]), float(CFG["size_settle_seconds"])
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*GB\b", re.I)
+PS_WAIT = float(CFG["ps_wait_seconds"])
 DRY = False
 SELF_PID = os.getpid()
 
@@ -141,27 +152,46 @@ def log(msg):
 def notify(msg):
     if DRY or not CFG["notify"]: return
     safe = msg.replace('"', "'")
-    subprocess.run(["osascript", "-e", f'display notification "{safe}" with title "memguard"'], capture_output=True)
+    run_out(["osascript", "-e", f'display notification "{safe}" with title "memguard"'])
+
+def run_out(cmd, wait=5):
+    """What a command prints, or None when it has not ended after `wait` seconds.
+    subprocess.run(timeout=...) is not enough: after the timeout it waits again for the child, and a child stuck in the kernel
+    cannot be killed, so the guard would hang with it. Here such a child is left behind."""
+    with tempfile.TemporaryFile() as f:
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.DEVNULL)
+        end = time.time() + wait
+        while p.poll() is None:
+            if time.time() > end:
+                try: p.kill()
+                except OSError: pass
+                return None
+            time.sleep(0.02)
+        f.seek(0); return f.read().decode("utf-8", "replace")
 
 def mem():
     """(available bytes, pressure level 1 normal / 2 warn / 4 critical)"""
-    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    out = run_out(["vm_stat"])
+    if not out: raise RuntimeError("vm_stat gave no answer")
     ps = int(re.search(r"page size of (\d+)", out).group(1))
     pg = lambda k: int(re.search(rf"{k}:\s+(\d+)", out).group(1)) if re.search(rf"{k}:\s+(\d+)", out) else 0
     avail = (pg("Pages free") + pg("Pages inactive") + pg("Pages speculative") + pg("Pages purgeable")) * ps
-    lvl = int(subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True).stdout.strip() or 1)
+    lvl = int((run_out(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]) or "").strip() or 1)
     # vm_stat's free+inactive undercounts what macOS can really hand out (reclaimable cache, compression), so also
     # use macOS's own "memory free percentage" (what `memory_pressure` reports) and take the larger of the two.
     try:
-        mp = subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=10).stdout
+        mp = run_out(["memory_pressure"], 10) or ""
         pct = int(re.search(r"free percentage:\s*(\d+)", mp).group(1))
-        total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip())
+        total = int(run_out(["sysctl", "-n", "hw.memsize"]).strip())
         avail = max(avail, total * pct // 100)
     except Exception as e: log(f"memory_pressure read failed: {e!r}")
     return avail, lvl
 
 def procs():
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,state=,etime=,command="], capture_output=True, text=True).stdout
+    """Every process by pid, or None when ps gives no answer (asked twice)."""
+    cmd = ["ps", "-axo", "pid=,ppid=,rss=,state=,etime=,command="]
+    out = run_out(cmd, PS_WAIT) or run_out(cmd, PS_WAIT)
+    if not out: return None
     P = {}
     for line in out.splitlines():
         p = line.split(None, 5)
@@ -169,7 +199,7 @@ def procs():
         P[int(p[0])] = dict(pid=int(p[0]), ppid=int(p[1]), rss=int(p[2]) * 1024, state=p[3], etime=p[4], cmd=p[5])
     # RSS misses GPU/Metal memory (a training job can show 0.75 GB RSS but a 7 GB real footprint). Use top's MEM (footprint).
     try:
-        t = subprocess.run(["top", "-l", "1", "-stats", "pid,mem"], capture_output=True, text=True, timeout=10).stdout
+        t = run_out(["top", "-l", "1", "-stats", "pid,mem"], 10) or ""
         mult = {"B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
         for line in t.splitlines():
             m = re.match(r"\s*(\d+)\s+([\d.]+)([BKMG])", line)
@@ -231,13 +261,41 @@ def stop_job(job):
             if not isinstance(p, int) or p < 2 or p == os.getpid(): continue
             try: os.kill(p, 0)
             except (ProcessLookupError, PermissionError): continue
-            st = subprocess.run(["ps", "-o", "stat=", "-p", str(p)], capture_output=True, text=True).stdout.strip()
+            st = run_out(["ps", "-o", "stat=", "-p", str(p)])
+            st = "?" if st is None else st.strip()   # no answer: count it as still there
             if st and not st.startswith("Z"): alive.append(p)   # an exited-but-unreaped (zombie) job counts as stopped
         if not alive: return "saved", time.time() - t0
         if mem()[0] < STOP_HARD_AVAIL: break
         time.sleep(0.5)
     sig(job, signal.SIGKILL)
     return "forced", time.time() - t0
+
+def children(pid):
+    """The processes below pid, found with pgrep, which can still answer when ps does not."""
+    out, stack = [], [pid]
+    while stack and len(out) < 2000:
+        for x in (run_out(["pgrep", "-P", str(stack.pop())], 3) or "").split():
+            if x.isdigit() and int(x) > 1 and int(x) not in out: out.append(int(x)); stack.append(int(x))
+    return out
+
+def pause_blind(paused):
+    """ps gives no answer: the Mac is overloaded and nothing can say by what. Pause (never kill) every heavy job of the queue; the usual
+    rules resume them one at a time once ps answers. Priority jobs go on (protect_priority_jobs). Anything a job started outside its
+    own process tree (an iOS simulator, for example) is not reached."""
+    have = {j["root"] for j in paused}
+    for s in HEAVY_SLOT_DIRS:
+        try:
+            with open(os.path.join(HERE, s, "pid")) as fh: pid = int(fh.read())
+            with open(os.path.join(HERE, s, "label")) as fh: label = fh.read().strip()
+        except (OSError, ValueError): continue
+        if CFG.get("protect_priority_jobs", True) and is_priority(label): continue
+        pids = children(pid)
+        if not pids or pids[0] in have: continue
+        j = dict(root=pids[0], pids=pids, rss=size_of(label), cmd=label[:140], etime="0:00")
+        sig(j, signal.SIGSTOP); paused.append(j)
+        log(f"PAUSED (ps gives no answer, the Mac is overloaded) pid {j['root']}, {len(pids)} process(es): {label}")
+        notify("Paused a big background job: the Mac is overloaded")
+    return paused
 
 def read_rank():
     """rank.txt: one label fragment per line, '#' comments, a line 'PARK' sends everything below it to the back."""
@@ -317,7 +375,13 @@ def main():
     except Exception as e: log(f"autosave error: {e!r}")
     try: paused = json.load(open(STATE))
     except Exception: paused = []
-    P = procs(); paused = [j for j in paused if j["root"] in P]
+    P = procs()
+    if P is None:
+        log("ps gave no answer: heavy jobs are paused until it does")
+        paused = pause_blind(paused)
+        if not DRY: json.dump(paused, open(STATE, "w"))
+        return
+    paused = [j for j in paused if j["root"] in P]
     avail, lvl = mem(); jobs = session_jobs(P)
     # Afterburner: auto-off / drop check (time up, pressure, load, battery, drop apps). It never pauses or kills anything itself.
     if AB and not DRY:
@@ -392,7 +456,7 @@ def main():
 def disk_and_swap():
     try:
         st = os.statvfs(os.path.expanduser(CFG["disk_path"])); disk_free = st.f_bavail * st.f_frsize
-        sw = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout
+        sw = run_out(["sysctl", "-n", "vm.swapusage"]) or ""
         used = re.search(r"used = ([\d.]+)([MG])", sw)
         swap_used = float(used.group(1)) * ((1 << 20) if used.group(2) == "M" else GB)
         return disk_free, swap_used
@@ -513,6 +577,51 @@ def timing_gate(order, T, free):
     elif os.path.exists(hold_f): os.remove(hold_f)
     return start
 
+# ---- named sizes ----
+def size_of(label):
+    """The memory a job names in its label: the largest "N GB" in it, or default_job_gb."""
+    n = [float(x) for x in SIZE_RE.findall(label or "")]
+    return int(max(n) * GB) if n else SIZE_DEFAULT
+
+def running_sizes(now=None):
+    """-> (what running jobs have named and may not have taken yet, seconds since the last heavy start or None).
+    After size_settle_seconds a job's real use shows in the memory reading, so its named size no longer counts."""
+    now, owed, last = now or time.time(), 0, None
+    for s in SLOT_DIRS:
+        p = os.path.join(HERE, s)
+        try:
+            with open(os.path.join(p, "pid")) as fh: pid = int(fh.read().strip())
+            age = now - os.path.getmtime(os.path.join(p, "pid"))
+            os.kill(pid, 0)
+        except PermissionError: pass       # alive, just not ours
+        except (OSError, ValueError): continue
+        heavy = s in HEAVY_SLOT_DIRS
+        if heavy: last = age if last is None else min(last, age)
+        try:
+            with open(os.path.join(p, "label")) as fh: label = fh.read()
+        except OSError: label = ""
+        if age < SIZE_SETTLE and (heavy or SIZE_RE.search(label)): owed += size_of(label)   # a light job counts only if it names a size
+    return owed, last
+
+def size_gate(start, T, avail, running):
+    """Of the tickets that may start now, the ONE that fits, or none. The first in line is waited for as long as something runs, so a
+    big job is not passed for ever by small ones; when nothing runs and it still does not fit, the next one that fits goes."""
+    if not CFG.get("size_gate", True) or not start: return start
+    owed, last = running_sizes()
+    if last is not None and last < START_GAP: return []
+    for f in start:
+        need = size_of(T[f][1])
+        if need <= avail - owed - (PAUSE_AVAIL if running else KILL_AVAIL): return [f]   # a job that runs alone may use more
+        note = os.path.join(HERE, "size_wait")
+        try:
+            with open(note) as fh: said = fh.read()
+        except OSError: said = ""
+        if said != f and not DRY:   # one log line per ticket
+            with open(note, "w") as fh: fh.write(f)
+            log(f"WAITS for memory: needs {g(need)}, available {g(avail)}, kept for jobs just started {g(owed)}: {T[f][1]}")
+        if running: return []
+    return []
+
 def dispatch(lane="queue", hold="queue_hold", heavy_lane=True):
     Q, H = os.path.join(HERE, lane), os.path.join(HERE, hold); os.makedirs(Q, exist_ok=True); os.makedirs(H, exist_ok=True)
     rank = read_rank()
@@ -566,6 +675,7 @@ def dispatch(lane="queue", hold="queue_hold", heavy_lane=True):
         running = sum(1 for s in HEAVY_SLOT_DIRS if os.path.isdir(os.path.join(HERE, s)))
         free = max(0, allowed - running)
         start = timing_gate(order, T, free)   # normally order[:free]; the timing lane may hold starts
+        start = size_gate(start, T, avail, running)   # one at a time, and only when its named size fits
         want_q = set(start)
         if not DRY:
             tmp = os.path.join(HERE, "visible.txt.tmp")
@@ -591,7 +701,7 @@ def dispatch(lane="queue", hold="queue_hold", heavy_lane=True):
     return order
 
 def status():
-    avail, lvl = mem(); P = procs()
+    avail, lvl = mem(); P = procs() or {}   # no answer from ps: no job list, the rest still prints
     print(f"config:      {CONFIG_FILE} ({'found' if os.path.exists(CONFIG_FILE) else 'not found, using defaults'})")
     print(f"available:   {g(avail)}   pressure level {lvl} (1 normal, 2 warn, 4 critical)")
     print(f"thresholds:  pause < {g(PAUSE_AVAIL)}, kill < {g(KILL_AVAIL)}, resume > {g(RESUME_AVAIL)}")
@@ -605,7 +715,11 @@ if __name__ == "__main__":
     if "--status" in sys.argv: status(); sys.exit(0)
     DRY = "--dry-run" in sys.argv
     try: dispatch(); dispatch("queue_light", "queue_light_hold", heavy_lane=False)
-    except Exception as e: log(f"dispatch error: {e!r}")
+    except Exception as e:
+        log(f"dispatch error: {e!r}")
+        if not DRY:
+            try: open(os.path.join(HERE, "visible.txt"), "w").close()   # what cannot be judged does not start
+            except OSError: pass
     try: main()
     except Exception as e: log(f"error: {e!r}")
     if not DRY and CFG.get("usage_prompt", True):   # last, so memory protection is never delayed; the dialog is a detached child
