@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-31 (named sizes, one heavy start at a time, no endless waiting)
+- **Named sizes**: the dispatcher reads the memory a job names in its label (`"app: three simulators (10 GB)"`, the largest GB number counts, `default_job_gb` = 3 when none is named) and starts it only when that fits beside what is free, less what jobs started in the last `size_settle_seconds` (300) have named and may not have taken yet. The first in line is waited for while something runs, so small jobs don't pass a big one for ever. `WAITS for memory` in `memguard.log` says why a job waits.
+- **One heavy start per `start_gap_seconds`** (60), so the second job sees what the first one takes.
+- **No endless waiting**: every system command the guard calls (`ps`, `top`, `vm_stat`, `sysctl`, `memory_pressure`, the notification) gets a few seconds. `subprocess.run(timeout=...)` was not enough: it waits again for a child that cannot be killed. When `ps` gives no answer twice, the running heavy jobs of the queue are paused (never killed, priority jobs go on) until it does.
+- When the dispatcher cannot judge the machine, nothing new starts. When the guard itself stands still, `heavyrun` lets only one heavy job run; before, everything that waited could start at once.
+- Why: three iOS simulators and two halves of a test run started within one second on a 24 GB Mac. Each fitted the memory reading by itself; together they took it to load 880 with 1.6 GB of free disk, and the guard stood still because `ps` never came back.
+- Set `size_gate` to `false` for the old behaviour. New settings in `config.example.json`; README section "Named sizes"; RULES.md rule 5. Tests: 16 in `tests/test_sizes.py`.
+
 ## 2026-12-29 (memcap: a hard memory cap per command)
 - New `memcap`: runs a command and kills it with everything it started when together they hold more than the cap; or watches a folder and kills any single process there over the cap. Looks ten times a second, fifty times from a quarter of the cap on (the folder: twice a second), measures `ri_phys_footprint`, says who held how much, exit code 137.
 - Why: `memguard.py` looks every 15 s and waits until the whole Mac is low. A looping test was reported at 122 GB in 2 min 20 s ([claude-code#91081](https://github.com/anthropics/claude-code/issues/91081)), about 1 GB a second.

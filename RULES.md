@@ -14,7 +14,9 @@ Numbers assume a 24 GB Mac; scale them to yours and match them to `config.json`.
    `HEAVY_LIGHT=1 heavyrun "<session>: <job>" <command...>`. It runs next to the heavy job, one light job at a time.
    If you are not sure it is small, it is heavy.
 4. Not heavy, never queue: copying files, installing a built app, code signing, zipping, reading logs, tests under a minute.
-5. Label queued jobs with their REAL peak memory. A job labelled "0.7 GB" that really uses 3 GB is what freezes queues.
+5. Label queued jobs with their REAL peak memory, simulators and hidden browsers included: "app: three simulators (10 GB, 8 min)". The guard
+   reads that number: a heavy job starts only when it fits beside what is free, one start per minute, and no number counts as 3 GB. A job
+   labelled "0.7 GB" that really uses 3 GB is what freezes queues. "WAITS for memory" in the log says why a job waits.
 6. Browser recordings and screen captures (headless Chrome, puppeteer, playwright) are heavy-lane jobs, never light.
 7. The guard (memguard, every 15 s) pauses session jobs when memory runs low, resumes them later, and kills the biggest one
    if memory is critical. If your job seems frozen, read `~/.config/memguard/memguard.log`. Do not restart it.

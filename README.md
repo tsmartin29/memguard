@@ -27,7 +27,7 @@ Run 20-30 Claude Code sessions on a 24 GB laptop and sooner or later two of them
 | `RULES.md` | A rules block to paste into your agents' standing instructions. |
 | `install.sh` | Copies files to `~/.config/memguard`, links `heavyrun`, `afterburner` and `tidy` into `~/.local/bin`, writes the launchd plist, loads it. |
 | `launchd/com.example.memguard.plist.template` | The launchd job (every 15 s). |
-| `tests/` | Unit tests (dispatcher ordering, rank file, manual order, priority, disk/swap hold, level-2 handling, stuck rule, job detection, light lane, heavyrun, timing lane, usage-limit prompt, graceful stop, afterburner, tidy). No test ever shows a dialog, and the tidy tests run on a scratch home, scratch volumes and a scratch Trash. |
+| `tests/` | Unit tests (dispatcher ordering, named sizes, a Mac that stops answering, rank file, manual order, priority, disk/swap hold, level-2 handling, stuck rule, job detection, light lane, heavyrun, timing lane, usage-limit prompt, graceful stop, afterburner, tidy). No test ever shows a dialog, and the tidy tests run on a scratch home, scratch volumes and a scratch Trash. |
 | `CHANGELOG.md` | What changed in each update. |
 
 ## Requirements
@@ -79,6 +79,21 @@ memcap --watch ~/agents/worktrees --limit 3G     # any single process working in
 ### What it will and will not touch
 
 It only acts on processes that have a Claude Code session (matched by `session_pattern`) or `heavyrun` as an ancestor. Browsers, the Claude app, Finder, system processes and anything in `protect_pattern` / `protect_extra` are skipped (add your DAW, IDE, etc. to `protect_extra`). Headless browsers started by a session do count as jobs. Killing is a last resort: the biggest session job gets SIGTERM and up to `stop_grace_seconds` (default 30) to save its work, for example a training run writing a checkpoint, then SIGKILL; its queue waiter exits so the session can re-queue it. The grace is 3 s when memory was already under `kill_avail_gb`, and it is cut short if memory falls under `stop_hard_avail_gb`. The log line says whether the job `saved` (exited by itself) or was `forced`.
+
+### Named sizes
+
+Free memory right now says nothing about the job that started a second ago. So the label of a heavy job names its real peak, `heavyrun "app: three simulators (10 GB)" ./run.sh`, and memguard starts it only when that fits:
+
+- The largest GB number in the label counts; a label without one counts as `default_job_gb` (3).
+- It must fit into the available memory, less what jobs started in the last `size_settle_seconds` (300) have named, and `pause_avail_gb` stays free on top. A job that runs alone may use more, down to `kill_avail_gb`.
+- One heavy job starts per `start_gap_seconds` (60).
+- The first in line is waited for while something runs, so small jobs don't pass a big one for ever. When nothing runs and it still doesn't fit, the next one that fits goes. A job that names more than your Mac can free waits for good: `WAITS for memory` in `memguard.log` tells you.
+
+Set `size_gate` to `false` to fill every free slot at once.
+
+### When the Mac stops answering
+
+Under extreme load even `ps` can hang. memguard gives every system command a few seconds. When `ps` stays silent twice (`ps_wait_seconds`, 8), it pauses the running heavy jobs of the queue until `ps` answers again, then resumes them one at a time; nothing is killed, jobs that match `priority_pattern` go on, and nothing new starts. Anything a job started outside its own process tree, such as an iOS simulator, is not reached. If the guard itself stands still, `heavyrun` lets one heavy job run at a time.
 
 ### Pressure level 2 and manual order
 
